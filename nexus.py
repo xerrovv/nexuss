@@ -1,0 +1,302 @@
+import base64, ctypes, os, socket, subprocess, sys, time
+from pathlib import Path
+from PySide6.QtCore import Qt, QThread, Signal, QPropertyAnimation, QByteArray, QStandardPaths
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import *
+
+VERSION = "3.1"
+NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+def svg(path, size=32, color="#2f8cff"):
+    data = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>'
+    pm = QPixmap(size, size); pm.fill(Qt.transparent)
+    p = QPainter(pm); QSvgRenderer(QByteArray(data.encode())).render(p); p.end()
+    return pm
+
+LOGO = "M4 20V4l16 16V4"
+CV = r"Software\Microsoft\Windows\CurrentVersion"
+REG = r"""function R($p,$n,$v,$t='DWord'){if(!(Test-Path $p)){New-Item $p -Force|Out-Null};New-ItemProperty $p -Name $n -Value $v -PropertyType $t -Force|Out-Null}
+"""
+
+def app(pid):
+    return f"""winget list --id {pid} -e --accept-source-agreements | Out-Null
+if($LASTEXITCODE -eq 0){{'Вже встановлено';exit 3}}
+winget install --id {pid} -e --source winget --silent --accept-package-agreements --accept-source-agreements
+if($LASTEXITCODE){{throw "winget: код $LASTEXITCODE"}}"""
+
+GROUPS = [
+ ("SYSTEM OPTIMIZATION", "M13 2 4 14h7l-1 8 9-12h-7z", [
+  ("Точка відновлення", r"""Enable-ComputerRestore -Drive "$env:SystemDrive\"
+Checkpoint-Computer -Description 'NEXUS' -WarningVariable w
+if($w){throw "$w"}"""),
+  ("Висока продуктивність", "powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c\nif($LASTEXITCODE){throw 'План недоступний'}"),
+  ("Темна тема", REG + f"R 'HKCU:\\{CV}\\Themes\\Personalize' AppsUseLightTheme 0\nR 'HKCU:\\{CV}\\Themes\\Personalize' SystemUsesLightTheme 0"),
+  ("Значок «Цей ПК»", REG + f"R 'HKCU:\\{CV}\\Explorer\\HideDesktopIcons\\NewStartPanel' '{{20D04FE0-3AEA-1069-A2D8-08002B30309D}}' 0"),
+ ]),
+ ("DRIVER UPDATE", "M7 7h10v10H7zM9 2v5M15 2v5M9 17v5M15 17v5M2 9h5M2 15h5M17 9h5M17 15h5", [
+  ("Драйвери з Windows Update", r"""$s=New-Object -ComObject Microsoft.Update.Session
+$set=New-Object -ComObject Microsoft.Update.UpdateColl
+foreach($u in $s.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver'").Updates){
+ if($u.DriverClass -eq 'Firmware' -or $u.Title -match 'BIOS|Firmware'){"MANUAL: пропущено прошивку $($u.Title)";continue}
+ if(!$u.EulaAccepted){$u.AcceptEula()}; $u.Title; $set.Add($u)|Out-Null}
+if(!$set.Count){'Нових драйверів у Windows Update немає';return}
+$d=$s.CreateUpdateDownloader();$d.Updates=$set;$d.Download()|Out-Null
+$i=$s.CreateUpdateInstaller();$i.Updates=$set;$r=$i.Install()
+if($r.ResultCode -ne 2){throw "Код встановлення $($r.ResultCode)"}
+if($r.RebootRequired){'MANUAL: потрібне перезавантаження'}"""),
+  ("Відеокарта: офіційний драйвер", r"""foreach($g in Get-CimInstance Win32_VideoController){"$($g.Name), драйвер $($g.DriverVersion)"
+ if($g.PNPDeviceID -match 'VEN_10DE'){Start-Process 'https://www.nvidia.com/en-us/software/nvidia-app/';'MANUAL: встановіть NVIDIA App і драйвер із відкритої сторінки'}
+ if($g.PNPDeviceID -match 'VEN_1002'){Start-Process 'https://www.amd.com/en/support/download/drivers.html';'MANUAL: встановіть AMD Software із відкритої сторінки'}}"""),
+  ("Перевірка пристроїв", r"""$bad=Get-CimInstance Win32_PnPEntity | Where-Object ConfigManagerErrorCode -ne 0
+foreach($x in $bad){"MANUAL: $($x.Name), код помилки $($x.ConfigManagerErrorCode)"}
+if(!$bad){'Помилок не знайдено'}"""),
+ ]),
+ ("SOFTWARE INSTALLATION", "M12 3v12m-5-5 5 5 5-5M4 21h16", [
+  ("Google Chrome", app("Google.Chrome")), ("Discord", app("Discord.Discord")),
+  ("Steam", app("Valve.Steam")), ("WinRAR", app("RARLab.WinRAR")),
+ ]),
+ ("SYSTEM CLEANUP", "M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14", [
+  ("Вимкнути автозапуск", REG + r"""$off=[byte[]](3,0,0,0,0,0,0,0,0,0,0,0)
+foreach($h in 'HKCU:','HKLM:'){
+ foreach($p in @(@('Software\Microsoft\Windows\CurrentVersion\Run','Run'),@('Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run','Run32'))){
+  if(Test-Path "$h\$($p[0])"){foreach($n in (Get-Item "$h\$($p[0])").Property){
+   if($n -and $n -notmatch 'SecurityHealth|Rtk|RTHD|Realtek|Waves'){$k="$h\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\$($p[1])"
+    $v=(Get-ItemProperty $k -ErrorAction SilentlyContinue).$n
+    if(!$v -or $v[0] -ne 3){Add-Content "$env:ProgramData\nexus-autostart.txt" "$k|$n" -Encoding UTF8}
+    R $k $n $off Binary;"Вимкнено: $n"}}}}}
+'MANUAL: перевірте автозавантаження в Диспетчері завдань'"""),
+  ("Видалити Edge (офіційно)", "winget uninstall --id Microsoft.Edge -e --silent --accept-source-agreements\nif($LASTEXITCODE){'MANUAL: система не дозволила видалити Edge';exit 3}"),
+  ("Перевірка системних файлів", "sfc /verifyonly\nif($LASTEXITCODE){throw 'SFC не завершив перевірку'}\n'MANUAL: перегляньте висновок SFC у журналі'"),
+ ]),
+ ("BOOST & PRIVACY", "M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z", [
+  ("Вимкнути рекламу та поради", REG + f"""$c='HKCU:\\{CV}\\ContentDeliveryManager'
+foreach($n in 'SilentInstalledAppsEnabled','SystemPaneSuggestionsEnabled','SubscribedContent-338388Enabled','SubscribedContent-338389Enabled'){{R $c $n 0}}
+R 'HKCU:\\{CV}\\AdvertisingInfo' Enabled 0"""),
+  ("Увімкнути ігровий режим", REG + r"R 'HKCU:\Software\Microsoft\GameBar' AutoGameModeEnabled 1"),
+  ("Прибрати зайві застосунки", "foreach($a in 'Microsoft.BingNews','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftSolitaireCollection','Microsoft.WindowsFeedbackHub','Clipchamp.Clipchamp'){Get-AppxPackage -Name $a | Remove-AppxPackage;\"Перевірено: $a\"}"),
+  ("Очистити тимчасові файли (старші 7 днів)", r"""Get-ChildItem $env:TEMP,"$env:windir\Temp" -Recurse -File -Force -ErrorAction SilentlyContinue |
+ Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) | Remove-Item -Force -ErrorAction SilentlyContinue
+'Очищення завершено, зайняті файли пропущено'"""),
+  ("Оптимізувати системний диск (TRIM / дефрагментація)", "Optimize-Volume -DriveLetter $env:SystemDrive[0]"),
+  ("Оновити встановлені програми", "winget upgrade --all --silent --accept-package-agreements --accept-source-agreements\nif($LASTEXITCODE){throw \"winget: код $LASTEXITCODE\"}"),
+  ("Відновити системні файли (DISM + SFC)", "DISM /Online /Cleanup-Image /RestoreHealth\nif($LASTEXITCODE){throw 'DISM: помилка'}\nsfc /scannow\nif($LASTEXITCODE){throw 'SFC: помилка'}"),
+ ]),
+ ("TOOLS & RECOVERY", "M14 6a4 4 0 0 0-5 5l-6 6 4 4 6-6a4 4 0 0 0 5-5l-3 3-4-4z", [
+  ("Стан дисків", "foreach($d in Get-PhysicalDisk){\"MANUAL: $($d.FriendlyName): $($d.HealthStatus)\"}"),
+  ("Звіт про батарею", r"""if(!(Get-CimInstance Win32_Battery)){'Батареї немає';exit 3}
+$f="$([Environment]::GetFolderPath('Desktop'))\battery-report.html"
+powercfg /batteryreport /output $f
+if($LASTEXITCODE){throw 'Не вдалося створити звіт'}
+"MANUAL: звіт про батарею: $f" """),
+  ("Резервна копія драйверів", r"""$f="$([Environment]::GetFolderPath('Desktop'))\DriverBackup"
+New-Item $f -ItemType Directory -Force | Out-Null
+Export-WindowsDriver -Online -Destination $f | Out-Null
+"MANUAL: драйвери збережено в $f" """),
+  ("Очистити кеш DNS", "ipconfig /flushdns\nif($LASTEXITCODE){throw 'Помилка ipconfig'}"),
+  ("Повернути автозапуск", REG + r"""$f="$env:ProgramData\nexus-autostart.txt"
+if(!(Test-Path $f)){'Немає що повертати';exit 3}
+foreach($l in Get-Content $f -Encoding UTF8){$k,$n=$l -split '\|',2
+ R $k $n ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) Binary;"Увімкнено: $n"}
+Remove-Item $f"""),
+  ("Повернути світлу тему", REG + f"R 'HKCU:\\{CV}\\Themes\\Personalize' AppsUseLightTheme 1\nR 'HKCU:\\{CV}\\Themes\\Personalize' SystemUsesLightTheme 1"),
+ ]),
+ ("PERFORMANCE & ACTIVATION", "M4 18a9 9 0 1 1 16 0M12 14l4-5", [
+  ("Статус активації Windows", r"""$p=Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL"
+if($p.LicenseStatus -contains 1){'MANUAL: Windows активовано'}else{'MANUAL: Windows не активовано'}"""),
+  ("Активувати заводським ключем ПК", r"""$k=(Get-CimInstance SoftwareLicensingService).OA3xOriginalProductKey
+if(!$k){'MANUAL: заводського ключа в прошивці немає';exit 3}
+cscript //nologo "$env:windir\System32\slmgr.vbs" /ipk $k | Out-Null
+if($LASTEXITCODE){throw 'Ключ не підходить до цієї редакції Windows'}
+cscript //nologo "$env:windir\System32\slmgr.vbs" /ato
+if($LASTEXITCODE){throw 'Активація не вдалася'}"""),
+  ("Ввести свій ключ (Параметри)", "Start-Process 'ms-settings:activation'\n'MANUAL: введіть ключ у вікні активації'"),
+  ("Вимкнути ефекти прозорості", REG + f"R 'HKCU:\\{CV}\\Themes\\Personalize' EnableTransparency 0"),
+  ("Очистити старі компоненти Windows", "DISM /Online /Cleanup-Image /StartComponentCleanup\nif($LASTEXITCODE){throw 'DISM: помилка'}"),
+  ("Очистити кеш оптимізації доставки", "Delete-DeliveryOptimizationCache -Force"),
+  ("Вимкнути гібернацію (лише настільний ПК)", "if(Get-CimInstance Win32_Battery){'Це ноутбук, пропущено';exit 3}\npowercfg /hibernate off\nif($LASTEXITCODE){throw 'Помилка powercfg'}"),
+ ]),
+]
+
+def ps(code):
+    full = "$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8\n$ErrorActionPreference='Stop'\ntry{\n" + code + "\n}catch{\"$_\";exit 1}"
+    return ["powershell", "-NoProfile", "-EncodedCommand", base64.b64encode(full.encode("utf-16le")).decode()]
+
+def online():
+    try:
+        socket.create_connection(("www.microsoft.com", 443), 5).close(); return True
+    except OSError:
+        return False
+
+class Worker(QThread):
+    status = Signal(int, str); line = Signal(str)
+    def __init__(self, tasks):
+        super().__init__(); self.tasks = tasks
+    def run(self):
+        for i, (name, code) in enumerate(self.tasks):
+            if self.isInterruptionRequested():
+                self.status.emit(i, "Skipped"); continue
+            if any(k in code for k in ("winget install", "winget upgrade", "Update.Session", "RestoreHealth")) and not online():
+                self.line.emit(f"{name}: немає інтернету"); self.status.emit(i, "Failed"); continue
+            self.status.emit(i, "Running"); self.line.emit(f"--- {name}")
+            try:
+                p = subprocess.Popen(ps(code), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
+                for s in p.stdout:
+                    if s.strip(): self.line.emit(s.rstrip())
+                result = {0: "Completed", 3: "Skipped"}.get(p.wait(), "Failed")
+            except Exception as e:
+                self.line.emit(str(e)); result = "Failed"
+            self.status.emit(i, result)
+
+class Info(QThread):
+    ready = Signal(str)
+    def run(self):
+        code = r"""$o=Get-CimInstance Win32_OperatingSystem
+"$($o.Caption) (збірка $($o.BuildNumber))"
+"CPU: $((Get-CimInstance Win32_Processor).Name)"
+"GPU: $((Get-CimInstance Win32_VideoController).Name -join ', ')"
+"RAM: $([math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB)) ГБ"
+$b=Get-CimInstance Win32_BaseBoard;"Плата: $($b.Manufacturer) $($b.Product) $($b.Version)"
+"Диски: $((Get-CimInstance Win32_DiskDrive|%{'{0:N0} ГБ' -f ($_.Size/1GB)}) -join ', ')"
+"""
+        try: out = subprocess.run(ps(code), capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN).stdout.strip()
+        except Exception as e: out = str(e)
+        self.ready.emit(out + "\nІнтернет: " + ("є" if online() else "немає"))
+
+def label(text, name=""):
+    w = QLabel(text); w.setObjectName(name); w.setWordWrap(True); return w
+
+def button(text, slot, name=""):
+    b = QPushButton(text); b.setObjectName(name); b.setCursor(Qt.PointingHandCursor); b.clicked.connect(slot); return b
+
+class Main(QMainWindow):
+    def __init__(self):
+        super().__init__(); self.setWindowTitle("NEXUS Windows Setup"); self.resize(1320, 880)
+        self.setWindowIcon(QIcon(svg(LOGO, 256))); self.stack = QStackedWidget(); self.setCentralWidget(self.stack)
+        self.worker = None; self.groups = []
+        self.build_home(); self.build_run(); self.build_done()
+        self.probe = Info(); self.probe.ready.connect(self.info.setText); self.probe.start()
+
+    def page(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(28, 24, 28, 24); v.setSpacing(16); self.stack.addWidget(w); return v
+
+    def build_home(self):
+        outer = QWidget(); row = QHBoxLayout(outer); row.setContentsMargins(0, 0, 0, 0); row.setSpacing(0)
+        side = QFrame(); side.setObjectName("side"); side.setFixedWidth(230); nav = QVBoxLayout(side)
+        main = QWidget(); v = QVBoxLayout(main); v.setContentsMargins(24, 20, 24, 20); v.setSpacing(14)
+        row.addWidget(side); row.addWidget(main, 1); self.stack.addWidget(outer); self.cards = []
+        nav.addWidget(label("NEXUS", "title"))
+        for i, title in enumerate(["Усі функції"] + [g[0] for g in GROUPS]):
+            b = button(title.capitalize() if i else title, lambda _=False, n=i - 1: self.filter_cards(n), "nav")
+            b.setCheckable(True); b.setAutoExclusive(True); b.setChecked(i == 0); nav.addWidget(b)
+        nav.addStretch(); head = QHBoxLayout(); logo = QLabel(); logo.setPixmap(svg(LOGO, 44))
+        head.addWidget(logo); head.addWidget(label("NEXUS Windows Setup", "title"), 1); head.addWidget(label("v" + VERSION, "dim")); v.addLayout(head)
+        self.info = label("Визначення системи…", "panel"); v.addWidget(self.info)
+        search = QLineEdit(); search.setPlaceholderText("Пошук функції…"); search.textChanged.connect(self.search_tasks); v.addWidget(search)
+        area = QScrollArea(); area.setWidgetResizable(True); area.setFrameShape(QFrame.NoFrame); inner = QWidget(); grid = QGridLayout(inner); grid.setSpacing(14); area.setWidget(inner); v.addWidget(area, 1)
+        for n, (title, icon, tasks) in enumerate(GROUPS):
+            card = QFrame(); card.setObjectName("card"); c = QVBoxLayout(card)
+            h = QHBoxLayout(); pic = QLabel(); pic.setPixmap(svg(icon)); h.addWidget(pic); h.addWidget(label(title, "head"), 1); c.addLayout(h)
+            boxes = []
+            for name, code in tasks:
+                b = QCheckBox(name); b.setChecked(not any(k in name for k in ("Стан", "Звіт", "Резервна", "DNS", "Повернути", "Edge", "застосунки", "тимчасові", "Оновити", "Відновити"))); c.addWidget(b); boxes.append((b, name, code))
+            c.addStretch(); c.addWidget(button("Запустити модуль", lambda _=False, g=n: self.start([g])))
+            [b.setChecked(False) for b, _, _ in boxes if n >= 5]; self.groups.append(boxes); self.cards.append(card); grid.addWidget(card, n // 2, n % 2)
+        big = button("START FULL SETUP", lambda: self.start(range(5)), "primary")
+        glow = QGraphicsDropShadowEffect(blurRadius=36, color=QColor("#2f8cff")); glow.setOffset(0, 0); big.setGraphicsEffect(glow); v.addWidget(big)
+
+    def filter_cards(self, n):
+        for i, c in enumerate(self.cards): c.setVisible(n < 0 or i == n)
+
+    def search_tasks(self, text):
+        for boxes in self.groups:
+            for b, name, _ in boxes: b.setVisible(text.lower() in name.lower())
+
+    def build_run(self):
+        v = self.page(); self.current = label("", "title"); v.addWidget(self.current)
+        self.bar = QProgressBar(); v.addWidget(self.bar); self.anim = QPropertyAnimation(self.bar, b"value"); self.anim.setDuration(500)
+        self.stop = button("Зупинити після поточного завдання", self.cancel); v.addWidget(self.stop)
+        self.list = QListWidget(); v.addWidget(self.list, 1); self.log = QPlainTextEdit(); self.log.setReadOnly(True); v.addWidget(self.log, 1)
+
+    def build_done(self):
+        v = self.page(); self.done_title = label("", "title"); v.addWidget(self.done_title)
+        self.summary = QPlainTextEdit(); self.summary.setReadOnly(True); v.addWidget(self.summary, 1)
+        v.addWidget(button("На головну", lambda: self.stack.setCurrentIndex(0)))
+        v.addWidget(button("Restart Computer", self.restart, "primary"))
+
+    def cancel(self):
+        self.worker.requestInterruption(); self.stop.setEnabled(False); self.stop.setText("Зупиняю після поточного завдання…")
+
+    def show_page(self, n):
+        self.stack.setCurrentIndex(n); w = self.stack.currentWidget()
+        fx = QGraphicsOpacityEffect(w); w.setGraphicsEffect(fx)
+        self.fade = QPropertyAnimation(fx, b"opacity"); self.fade.setDuration(350)
+        self.fade.setStartValue(0.0); self.fade.setEndValue(1.0)
+        self.fade.finished.connect(lambda: w.setGraphicsEffect(None)); self.fade.start()
+
+    def ask(self, text):
+        return QMessageBox.question(self, "NEXUS", text) == QMessageBox.Yes
+
+    def start(self, ids):
+        chosen = [(n, c) for g in ids for b, n, c in self.groups[g] if b.isChecked()]
+        self.unchecked = sum(not b.isChecked() for g in ids for b, _, _ in self.groups[g])
+        if not chosen or not self.ask("Буде виконано:\n\n" + "\n".join(n for n, _ in chosen) + "\n\nПродовжити?"): return
+        self.tasks = chosen; self.results = ["Waiting"] * len(chosen); self.list.clear(); self.log.clear(); self.bar.setValue(0)
+        self.list.addItems([f"Waiting   {n}" for n, _ in chosen]); self.show_page(1); self.stop.setEnabled(True); self.stop.setText("Зупинити після поточного завдання")
+        self.worker = Worker(chosen); self.worker.status.connect(self.update_task); self.worker.line.connect(self.log.appendPlainText)
+        self.worker.finished.connect(self.finish); self.worker.start()
+
+    def update_task(self, i, state):
+        self.results[i] = state; name = self.tasks[i][0]; self.list.item(i).setText(f"{state}   {name}")
+        self.list.item(i).setForeground(QColor({"Running": "#2f8cff", "Completed": "#4cd487", "Failed": "#ff5d6c"}.get(state, "#9aa4b2")))
+        done = sum(r not in ("Waiting", "Running") for r in self.results)
+        self.current.setText(f"{name} · {100 * done // len(self.tasks)}%")
+        self.anim.stop(); self.anim.setStartValue(self.bar.value()); self.anim.setEndValue(100 * done // len(self.tasks)); self.anim.start()
+
+    def finish(self):
+        r = self.results; log = self.log.toPlainText()
+        lines = [f"Успішно: {r.count('Completed')}", f"Помилок: {r.count('Failed')}", f"Пропущено: {r.count('Skipped') + self.unchecked}", ""]
+        lines += [f"{s}: {n}" for s, (n, _) in zip(r, self.tasks)]
+        lines += [""] + [x for x in log.splitlines() if x.startswith("MANUAL:")]
+        text = "\n".join(lines); self.summary.setPlainText(text)
+        self.done_title.setText("YOUR SYSTEM IS READY" if "Failed" not in r and not self.worker.isInterruptionRequested() else "ЗАВЕРШЕНО НЕ ПОВНІСТЮ")
+        try:
+            desk = Path(QStandardPaths.writableLocation(QStandardPaths.DesktopLocation))
+            (desk / f"nexus-report-{time.strftime('%Y%m%d-%H%M%S')}.txt").write_text(text + "\n\n" + log, encoding="utf-8-sig")
+        except OSError as e: self.summary.appendPlainText(f"Звіт не збережено: {e}")
+        self.show_page(2)
+
+    def restart(self):
+        if self.ask("Перезавантажити комп’ютер зараз? Збережіть відкриті файли."): subprocess.run(["shutdown", "/r", "/t", "5"], creationflags=NOWIN)
+
+    def closeEvent(self, e):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "NEXUS", "Дочекайтеся завершення завдань."); e.ignore()
+
+STYLE = """
+QWidget{background:#111317;color:#e6e9ef;font-family:'Segoe UI';font-size:14px}
+QLabel,QCheckBox{background:transparent}
+#title{font-size:26px;font-weight:600}#head{font-weight:600;color:#fff}#dim{color:#8a93a3}
+#card,#panel{background:#1a1d23;border:1px solid #2a2f38;border-radius:14px;padding:8px}#card:hover{border-color:#2f8cff}
+#card QLabel{border:0}
+#side{background:#0b0d10;border-right:1px solid #232831}#side QLabel{color:#2f8cff;padding:10px}
+#nav{text-align:left;background:transparent;border:0;padding:12px;color:#9aa4b2}
+#nav:hover{background:#171a20;color:#fff}#nav:checked{background:#14233a;color:#fff;border-left:3px solid #2f8cff}
+QLineEdit{background:#0b0d10;border:1px solid #2a2f38;border-radius:9px;padding:9px}QLineEdit:focus{border-color:#2f8cff}
+QCheckBox{spacing:9px;padding:3px}QCheckBox::indicator{width:16px;height:16px;border:1px solid #414a5c;border-radius:4px}
+QCheckBox::indicator:checked{background:#2f8cff;border-color:#8cc0ff}
+QPushButton{background:#232831;border:1px solid #313847;border-radius:9px;padding:9px}
+QPushButton:hover{border-color:#2f8cff}QPushButton:pressed{background:#171a20}
+#primary{background:#1673f0;font-size:17px;font-weight:700;padding:14px}#primary:hover{background:#2f8cff}
+QListWidget,QPlainTextEdit{background:#0b0d10;border:1px solid #2a2f38;border-radius:10px;padding:8px}
+QProgressBar{background:#0b0d10;border:0;border-radius:7px;height:14px;text-align:center}
+QProgressBar::chunk{background:#2f8cff;border-radius:7px}
+"""
+
+if __name__ == "__main__":
+    qt = QApplication(sys.argv)
+    if "--make-icon" in sys.argv:
+        sys.exit(0 if svg(LOGO, 256).save("nexus.ico", "ICO") else 1)
+    if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
+        QMessageBox.warning(None, "NEXUS", "Запустіть програму у Windows від імені адміністратора."); sys.exit(1)
+    qt.setStyle("Fusion"); qt.setStyleSheet(STYLE); w = Main(); w.show(); sys.exit(qt.exec())
