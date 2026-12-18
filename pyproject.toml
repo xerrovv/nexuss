@@ -1,5 +1,5 @@
 [tool.ruff]
-line-length = 140
+line-length = 240
 target-version = "py312"
 extend-exclude = [".venv"]
 

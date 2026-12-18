@@ -1,11 +1,11 @@
 import base64, ctypes, faulthandler, json, logging, logging.handlers, os, platform, re, socket, subprocess, sys, threading, time, traceback
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, Signal, QPropertyAnimation, QByteArray, QLineF, QStandardPaths, QtMsgType, qInstallMessageHandler
+from PySide6.QtCore import Qt, QThread, Signal, QPropertyAnimation, QByteArray, QLineF, QStandardPaths, QTimer, QtMsgType, qInstallMessageHandler
 from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPen, QPixmap, QRadialGradient
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import *
 
-VERSION = "4.4"
+VERSION = "5.1"
 from compx import CompXPage
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -412,7 +412,7 @@ class Main(QMainWindow):
         super().__init__(); self.setWindowTitle("NEXUS Windows Setup"); self.resize(1320, 880)
         self.setWindowIcon(QIcon(svg(LOGO, 256))); self.backdrop = Backdrop(); lay = QVBoxLayout(self.backdrop); lay.setContentsMargins(0, 0, 0, 0); self.stack = QStackedWidget(); lay.addWidget(self.stack); self.setCentralWidget(self.backdrop)
         self.worker = None; self.groups = []
-        self.build_home(); self.build_run(); self.build_done(); self.build_backup(); self.build_logs(); self.build_compx(); self.build_settings(); self.apply_theme(load_theme())
+        self.build_home(); self.build_run(); self.build_done(); self.build_backup(); self.build_logs(); self.build_compx(); self.build_settings(); self.build_tweaks(); self.build_dashboard(); self.apply_theme(load_theme())
         self.probe = Info(); self.probe.ready.connect(self.info.setText); self.probe.start()
 
     def page(self):
@@ -427,7 +427,7 @@ class Main(QMainWindow):
         for i, title in enumerate(["Усі функції"] + [g[0] for g in GROUPS]):
             b = button(title.capitalize() if i else title, lambda _=False, n=i - 1: self.filter_cards(n), "nav")
             b.setCheckable(True); b.setAutoExclusive(True); b.setChecked(i == 0); nav.addWidget(b)
-        nav.addStretch(); nav.addWidget(button("Backup & Restore", self.open_backup, "nav")); nav.addWidget(button("Логи та помилки", self.open_logs, "nav")); nav.addWidget(button("CompX: послуги, контакти, Windows", lambda: self.show_page(5), "nav")); nav.addWidget(button("Налаштування", lambda: self.show_page(6), "nav")); head = QHBoxLayout(); logo = QLabel(); logo.setPixmap(svg(LOGO, 44))
+        nav.addStretch(); nav.addWidget(button("Backup & Restore", self.open_backup, "nav")); nav.addWidget(button("Логи та помилки", self.open_logs, "nav")); nav.addWidget(button("CompX: послуги, контакти, Windows", lambda: self.show_page(5), "nav")); nav.addWidget(button("Панель стану (Dashboard)", self.open_dashboard, "nav")); nav.addWidget(button("Твіки та відкат", lambda: self.open_tweaks(), "nav")); nav.addWidget(button("Налаштування", lambda: self.show_page(6), "nav")); head = QHBoxLayout(); logo = QLabel(); logo.setPixmap(svg(LOGO, 44))
         head.addWidget(logo); head.addWidget(label("NEXUS Windows Setup", "title"), 1); head.addWidget(label("v" + VERSION, "dim")); v.addLayout(head)
         self.info = label("Визначення системи…", "panel"); v.addWidget(self.info)
         search = QLineEdit(); search.setPlaceholderText("Пошук функції…"); search.textChanged.connect(self.search_tasks); v.addWidget(search)
@@ -531,6 +531,124 @@ class Main(QMainWindow):
         QApplication.instance().setStyleSheet(STYLE.replace("@ACC2", t["accent2"]).replace("@ACC", t["accent"]))
         save_theme(name)
 
+    def build_tweaks(self):
+        v = self.page(); v.addWidget(label("Твіки та відкат", "title")); self.tx = None
+        try:
+            from nexus_core import db as ncdb, paths as ncpaths, profiles as ncprof, registry as ncreg, tweaks as nct, transactions as nctx
+            self.nct, self.ncprof = nct, ncprof
+            self.core_db = ncdb.Database(ncpaths.data_dir() / "nexus.db")
+            self.tx = nctx.OperationManager(self.core_db, ncreg.WinRegistry(), build=sys.getwindowsversion().build)
+        except Exception:
+            log.exception("Ядро NEXUS недоступне")
+            v.addWidget(label("Ядро NEXUS недоступне на цій системі. Деталі в розділі «Логи та помилки».")); v.addWidget(button("← На головну", lambda: self.show_page(0))); return
+        v.addWidget(label("Кожна зміна зберігає початкове значення, перевіряється після запису й може бути відкочена.", "dim"))
+        row = QHBoxLayout(); self.profbox = QComboBox(); self.profbox.addItems(list(ncprof.load_all(self.core_db))); row.addWidget(self.profbox, 1)
+        row.addWidget(button("Застосувати профіль", self.apply_profile_ui)); v.addLayout(row)
+        self.twlist = QListWidget(); self.twlist.setSelectionMode(QAbstractItemView.MultiSelection); self.twlist.currentRowChanged.connect(self.show_tweak); v.addWidget(self.twlist, 2)
+        self.twinfo = QPlainTextEdit(); self.twinfo.setReadOnly(True); v.addWidget(self.twinfo, 1)
+        v.addWidget(button("Застосувати вибрані", self.apply_tweaks_ui)); v.addWidget(button("Відкотити вибрані", self.rollback_tweaks_ui))
+        v.addWidget(button("← На головну", lambda: self.show_page(0)))
+
+    def open_tweaks(self):
+        if self.tx: self.refresh_tweaks()
+        self.show_page(7)
+
+    def refresh_tweaks(self):
+        names = {"applied": "застосовано", "not_applied": "не застосовано", "incompatible": "недоступно на цій збірці"}
+        self.twlist.clear(); self.twlist.addItems([f"{t.title}  [{names[self.tx.state(t)]}]" for t in self.nct.CATALOG])
+
+    def show_tweak(self, row):
+        if not self.tx or not 0 <= row < len(self.nct.CATALOG): return
+        t = self.nct.CATALOG[row]; ops = "\n".join(f"  {o.hive}\\{o.path}\\{o.name} = {o.data}" for o in t.ops)
+        last = self.tx.last_applied(t.id)
+        self.twinfo.setPlainText(f"{t.title}\n\n{t.description}\n\nРизик: {t.risk}. Права адміністратора: {'так' if t.admin else 'ні'}.\nЗмінюється:\n{ops}\n\nВідкат: {'доступний' if last else 'немає застосованої операції'}")
+
+    def apply_tweaks_ui(self):
+        rows = sorted(i.row() for i in self.twlist.selectedIndexes()); items = [self.nct.CATALOG[r] for r in rows]
+        if not items or not self.ask("Буде застосовано:\n\n" + "\n".join(t.title for t in items) + "\n\nПродовжити?"): return
+        report = []
+        for t in items:
+            try: self.tx.apply(t); report.append(f"OK: {t.title}")
+            except Exception as e:
+                log.error("Твік %s не застосовано: %s", t.id, e); report.append(f"ПОМИЛКА: {t.title}: {e}")
+        self.refresh_tweaks(); QMessageBox.information(self, "NEXUS", "\n".join(report))
+
+    def rollback_tweaks_ui(self):
+        rows = sorted(i.row() for i in self.twlist.selectedIndexes()); report = []
+        for r in rows:
+            t = self.nct.CATALOG[r]; op = self.tx.last_applied(t.id)
+            if not op: report.append(f"Немає що відкочувати: {t.title}"); continue
+            try: self.tx.rollback(op); report.append(f"Відкочено: {t.title}")
+            except Exception as e:
+                log.error("Відкат %s: %s", t.id, e); report.append(f"ПОМИЛКА відкату: {t.title}: {e}")
+        if report: self.refresh_tweaks(); QMessageBox.information(self, "NEXUS", "\n".join(report))
+
+    def apply_profile_ui(self):
+        prof = self.ncprof.load_all(self.core_db)[self.profbox.currentText()]
+        if not prof.tweaks: QMessageBox.information(self, "NEXUS", "Профіль нічого не змінює."); return
+        if not self.ask(f"Профіль «{prof.name}» застосує:\n\n" + "\n".join(self.nct.BY_ID[i].title for i in prof.tweaks) + "\n\nПродовжити?"): return
+        res = self.ncprof.apply_profile(self.tx, prof); self.refresh_tweaks()
+        QMessageBox.information(self, "NEXUS", "\n".join(f"{k}: {'OK' if not v.startswith('ПОМИЛКА') else v}" for k, v in res.items()))
+
+    def build_dashboard(self):
+        v = self.page(); v.addWidget(label("Панель стану системи", "title")); self.dash = None
+        try:
+            from nexus_core import health, live, sysinfo
+            self.dash = (health, live, sysinfo); self.live = live.LiveMetrics()
+        except Exception:
+            log.exception("Модулі Dashboard недоступні"); v.addWidget(label("Dashboard недоступний. Деталі в журналі.")); return
+        self.dinfo = label("Збираю інформацію про систему…", "panel"); v.addWidget(self.dinfo)
+        self.dbars = {}
+        for key, name in (("cpu", "CPU"), ("ram", "RAM"), ("disk", "Диск"), ("net_down", "Мережа ↓")):
+            row = QHBoxLayout(); lab = QLabel(name); lab.setMinimumWidth(80); bar = QProgressBar(); spark = Sparkline(); val = QLabel("Недоступно"); val.setMinimumWidth(150)
+            for w in (lab, bar, spark, val): row.addWidget(w, 3 if w is spark else 0)
+            v.addLayout(row); self.dbars[key] = (bar, spark, val)
+        self.dhealth = label("", "head"); v.addWidget(self.dhealth)
+        self.dlist = QListWidget(); self.dlist.currentRowChanged.connect(self.show_rec); v.addWidget(self.dlist, 1)
+        self.ddetail = QPlainTextEdit(); self.ddetail.setReadOnly(True); v.addWidget(self.ddetail, 1)
+        v.addWidget(button("Оновити дані", self.collect_dashboard)); v.addWidget(button("← На головну", lambda: self.show_page(0)))
+        self.recs = []; self.dtimer = QTimer(self); self.dtimer.setInterval(2000); self.dtimer.timeout.connect(self.dash_tick)
+        self.stack.currentChanged.connect(lambda i: self.dtimer.start() if i == 8 else self.dtimer.stop())
+
+    def open_dashboard(self):
+        self.show_page(8)
+        if self.dash and not self.recs and not getattr(self, "collecting", False): self.collect_dashboard()
+
+    def collect_dashboard(self):
+        if not self.dash: return
+        self.collecting = True; self.dinfo.setText("Збираю інформацію про систему…"); self.drun = Runner(self.dash[2].COLLECT_PS)
+        self.drun.ready.connect(self.dash_collected); self.drun.start()
+
+    def dash_collected(self, text):
+        self.collecting = False; health, _, sysinfo = self.dash
+        try: snap = sysinfo.parse_snapshot(text)
+        except sysinfo.SnapshotError as e:
+            log.error("Dashboard: %s", e); self.dinfo.setText(f"Не вдалося отримати дані: {e}"); return
+        na = "Недоступно"; o, c = snap.get("os") or {}, snap.get("cpu") or {}
+        gpus = ", ".join(g.get("name") or na for g in snap["gpus"]) or na; disks = ", ".join(f"{d['letter']}: {d['free'] / 1024**3:.0f} з {d['size'] / 1024**3:.0f} ГБ вільно" for d in snap["volumes"] if d.get("size")) or na
+        up = f"{snap['uptime_days']:.1f} дн." if snap.get("uptime_days") is not None else na
+        self.dinfo.setText(f"{o.get('caption', na)} · збірка {o.get('build', na)} · {o.get('arch', na)}\nCPU: {c.get('name', na)} ({c.get('cores', '?')} ядер, {c.get('threads', '?')} потоків)\nGPU: {gpus}\nRAM: {snap['ram_gb'] or na} ГБ · Диски: {disks}\nПлата: {(snap.get('board') or {}).get('vendor', na)} {(snap.get('board') or {}).get('product', '')} · BIOS: {(snap.get('bios') or {}).get('version', na)} · Аптайм: {up}\nТемператури: {na} (потрібен датчик виробника)")
+        value, parts = health.score(snap); self.recs = health.analyze(snap)
+        why = "; ".join(f"{t} (−{p})" for t, p in parts) or "знижувальних факторів не виявлено"
+        self.dhealth.setText(f"Стан системи: {value}/100, {health.label(value)}. Оцінка за відкритими критеріями: {why}")
+        self.dlist.clear(); self.dlist.addItems([f"{'Проблема' if r.kind == 'problem' else 'Рекомендація'}: {r.title}" for r in self.recs] or ["Проблем не виявлено"])
+
+    def show_rec(self, row):
+        if not 0 <= row < len(self.recs): return
+        r = self.recs[row]
+        self.ddetail.setPlainText(f"{r.title}\n\n{r.description}\n\nВиявлено: {r.condition}\nСвідчення: {r.evidence}\nРизик: {r.risk}\nРішення: {r.solution}\nПрава адміністратора: {'так' if r.admin else 'ні'}. Відновлення: {'підтримується' if r.restorable else 'не застосовується'}")
+
+    def dash_tick(self):
+        _, live, _ = self.dash; m = self.live.sample()
+        for key, (bar, spark, val) in self.dbars.items():
+            x = m.get(key)
+            if key == "net_down":
+                bar.setValue(0); val.setText(f"↓ {live.human_rate(x)}  ↑ {live.human_rate(m.get('net_up'))}")
+            else:
+                bar.setValue(int(x) if x is not None else 0)
+                val.setText("Недоступно" if x is None else f"{x:.0f}%" + (f" · {m['cpu_mhz']} МГц" if key == "cpu" and m.get("cpu_mhz") else "") + (f" · {m['ram_used_gb']}/{m['ram_total_gb']} ГБ" if key == "ram" else ""))
+            spark.set_values(self.live.history[key])
+
     def build_run(self):
         v = self.page(); self.current = label("", "title"); v.addWidget(self.current)
         self.bar = QProgressBar(); v.addWidget(self.bar); self.anim = QPropertyAnimation(self.bar, b"value"); self.anim.setDuration(500)
@@ -624,6 +742,18 @@ def save_theme(name):
     try:
         SETTINGS.parent.mkdir(parents=True, exist_ok=True); SETTINGS.write_text(json.dumps({"theme": name}), encoding="utf-8")
     except OSError: pass
+
+class Sparkline(QWidget):
+    def __init__(self):
+        super().__init__(); self.values = []; self.setMinimumHeight(46)
+    def set_values(self, values):
+        self.values = list(values); self.update()
+    def paintEvent(self, e):
+        if len(self.values) < 2: return
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); w, h = self.width(), self.height(); top = max(max(self.values), 1.0)
+        pts = [(w * i / (len(self.values) - 1), h - 4 - (h - 8) * v / top) for i, v in enumerate(self.values)]
+        p.setPen(QPen(QColor(self.palette().highlight().color()), 2))
+        for a, b in zip(pts, pts[1:]): p.drawLine(QLineF(a[0], a[1], b[0], b[1]))
 
 class Backdrop(QWidget):
     def __init__(self):
