@@ -1,0 +1,23 @@
+name: Build EXE
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install PySide6 pyinstaller
+      - run: python nexus.py --make-icon
+      - run: pyinstaller --noconfirm --onefile --windowed --uac-admin --icon nexus.ico --name NEXUS-Windows-Setup nexus.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NEXUS-Windows-Setup
+          path: dist/NEXUS-Windows-Setup.exe
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create $env:GITHUB_REF_NAME dist/NEXUS-Windows-Setup.exe --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
