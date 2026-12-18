@@ -1,11 +1,11 @@
-import base64, ctypes, os, socket, struct, subprocess, sys, time
+import base64, ctypes, faulthandler, json, logging, logging.handlers, os, platform, re, socket, subprocess, sys, threading, time, traceback
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, Signal, QPropertyAnimation, QByteArray, QBuffer, QIODevice, QStandardPaths
+from PySide6.QtCore import Qt, QThread, Signal, QPropertyAnimation, QByteArray, QStandardPaths, QtMsgType, qInstallMessageHandler
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import *
 
-VERSION = "3.1"
+VERSION = "4.2"
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 def svg(path, size=32, color="#2f8cff"):
@@ -13,26 +13,6 @@ def svg(path, size=32, color="#2f8cff"):
     pm = QPixmap(size, size); pm.fill(Qt.transparent)
     p = QPainter(pm); QSvgRenderer(QByteArray(data.encode())).render(p); p.end()
     return pm
-
-def save_icon(path="nexus.ico", size=256):
-    pm = svg(LOGO, size)
-    if pm.save(path, "ICO") and Path(path).exists() and Path(path).stat().st_size > 0:
-        return True
-    # Fallback: embed PNG inside standard ICO container (supported by Windows Vista+ and PyInstaller)
-    buf = QByteArray()
-    qbuf = QBuffer(buf)
-    if not qbuf.open(QIODevice.WriteOnly):
-        return False
-    ok = pm.save(qbuf, "PNG")
-    qbuf.close()
-    png = bytes(buf)
-    if not ok or not png:
-        return False
-    dim = 0 if size >= 256 else size
-    header = struct.pack("<HHH", 0, 1, 1)
-    entry = struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png), 22)
-    Path(path).write_bytes(header + entry + png)
-    return Path(path).stat().st_size > 22
 
 LOGO = "M4 20V4l16 16V4"
 CV = r"Software\Microsoft\Windows\CurrentVersion"
@@ -51,6 +31,7 @@ GROUPS = [
 Checkpoint-Computer -Description 'NEXUS' -WarningVariable w
 if($w){throw "$w"}"""),
   ("Висока продуктивність", "powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c\nif($LASTEXITCODE){throw 'План недоступний'}"),
+  ("Панель завдань ліворуч (лише Windows 11)", REG + f"if([int](Get-CimInstance Win32_OperatingSystem).BuildNumber -lt 22000){{'Тільки для Windows 11';exit 3}}\nR 'HKCU:\\{CV}\\Explorer\\Advanced' TaskbarAl 0"),
   ("Темна тема", REG + f"R 'HKCU:\\{CV}\\Themes\\Personalize' AppsUseLightTheme 0\nR 'HKCU:\\{CV}\\Themes\\Personalize' SystemUsesLightTheme 0"),
   ("Значок «Цей ПК»", REG + f"R 'HKCU:\\{CV}\\Explorer\\HideDesktopIcons\\NewStartPanel' '{{20D04FE0-3AEA-1069-A2D8-08002B30309D}}' 0"),
  ]),
@@ -98,7 +79,7 @@ R 'HKCU:\\{CV}\\AdvertisingInfo' Enabled 0"""),
   ("Очистити тимчасові файли (старші 7 днів)", r"""Get-ChildItem $env:TEMP,"$env:windir\Temp" -Recurse -File -Force -ErrorAction SilentlyContinue |
  Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) | Remove-Item -Force -ErrorAction SilentlyContinue
 'Очищення завершено, зайняті файли пропущено'"""),
-  ("Оптимізувати системний диск (TRIM / дефрагментація)", "Optimize-Volume -DriveLetter ($env:SystemDrive.TrimEnd(':'))"),
+  ("Оптимізувати системний диск (TRIM / дефрагментація)", "Optimize-Volume -DriveLetter $env:SystemDrive[0]"),
   ("Оновити встановлені програми", "winget upgrade --all --silent --accept-package-agreements --accept-source-agreements\nif($LASTEXITCODE){throw \"winget: код $LASTEXITCODE\"}"),
   ("Відновити системні файли (DISM + SFC)", "DISM /Online /Cleanup-Image /RestoreHealth\nif($LASTEXITCODE){throw 'DISM: помилка'}\nsfc /scannow\nif($LASTEXITCODE){throw 'SFC: помилка'}"),
  ]),
@@ -116,9 +97,7 @@ Export-WindowsDriver -Online -Destination $f | Out-Null
   ("Очистити кеш DNS", "ipconfig /flushdns\nif($LASTEXITCODE){throw 'Помилка ipconfig'}"),
   ("Повернути автозапуск", REG + r"""$f="$env:ProgramData\nexus-autostart.txt"
 if(!(Test-Path $f)){'Немає що повертати';exit 3}
-foreach($l in Get-Content $f -Encoding UTF8){
- if(!$l.Trim()){continue}
- $k,$n=$l -split '\|',2
+foreach($l in Get-Content $f -Encoding UTF8){$k,$n=$l -split '\|',2
  R $k $n ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) Binary;"Увімкнено: $n"}
 Remove-Item $f"""),
   ("Повернути світлу тему", REG + f"R 'HKCU:\\{CV}\\Themes\\Personalize' AppsUseLightTheme 1\nR 'HKCU:\\{CV}\\Themes\\Personalize' SystemUsesLightTheme 1"),
@@ -138,7 +117,239 @@ if($LASTEXITCODE){throw 'Активація не вдалася'}"""),
   ("Очистити кеш оптимізації доставки", "Delete-DeliveryOptimizationCache -Force"),
   ("Вимкнути гібернацію (лише настільний ПК)", "if(Get-CimInstance Win32_Battery){'Це ноутбук, пропущено';exit 3}\npowercfg /hibernate off\nif($LASTEXITCODE){throw 'Помилка powercfg'}"),
  ]),
+ ("WINDOWS CHECK", "M3 4h8v8H3zM13 4h8v8h-8zM3 14h8v6H3zM13 14h8v6h-8z", [
+  ("Версія Windows і підтримка", r"""
+$o=Get-CimInstance Win32_OperatingSystem
+$b=[int]$o.BuildNumber
+$v=if($b -ge 22000){'Windows 11'}else{'Windows 10'}
+"MANUAL: $v, $($o.Caption), збірка $b, $($o.OSArchitecture), мова $((Get-Culture).Name)"
+if($b -lt 22000){'MANUAL: Windows 10: перевірте на сайті Microsoft, чи система ще отримує оновлення безпеки або ESU'}
+$p=Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL"
+if($p.LicenseStatus -contains 1){'MANUAL: активація: Windows активовано'}else{'MANUAL: активація: Windows не активовано'}
+"""),
+  ("Доступні оновлення Windows", r"""
+$s=New-Object -ComObject Microsoft.Update.Session
+$r=$s.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Software'")
+"MANUAL: доступно оновлень Windows: $($r.Updates.Count)"
+foreach($u in $r.Updates){"MANUAL:  - $($u.Title)"}
+"""),
+  ("Стан захисту (Defender, Firewall, SmartScreen)", r"""
+try{$d=Get-MpComputerStatus
+"MANUAL: Defender: антивірус $($d.AntivirusEnabled), захист у реальному часі $($d.RealTimeProtectionEnabled), Tamper Protection $($d.IsTamperProtected)"
+$t=Get-MpThreatDetection | Select-Object -First 5
+if($t){foreach($x in $t){"MANUAL: загроза: $($x.ThreatID) $($x.InitialDetectionTime)"}}else{'MANUAL: журнал загроз порожній'}
+}catch{'MANUAL: Defender недоступний (можливо, встановлено інший антивірус)'}
+foreach($f in Get-NetFirewallProfile){"MANUAL: Firewall $($f.Name): $($f.Enabled)"}
+$ss=(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -ErrorAction SilentlyContinue).SmartScreenEnabled
+"MANUAL: SmartScreen: $(if($ss){$ss}else{'за замовчуванням'})"
+"""),
+ ]),
+ ("HARDWARE SCAN", "M5 4h14v12H5zM9 20h6M12 16v4", [
+  ("Процесор", r"""
+$c=Get-CimInstance Win32_Processor | Select-Object -First 1
+"MANUAL: CPU: $($c.Name.Trim()), $($c.Manufacturer), ядер $($c.NumberOfCores), потоків $($c.NumberOfLogicalProcessors)"
+"MANUAL: частота: база $($c.MaxClockSpeed) МГц, зараз $($c.CurrentClockSpeed) МГц, кеш L3 $($c.L3CacheSize) КБ"
+'MANUAL: температура CPU недоступна без датчика виробника'
+"""),
+  ("Відеокарта", r"""
+$k='HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+foreach($s in Get-ChildItem $k -ErrorAction SilentlyContinue){
+ $p=Get-ItemProperty $s.PSPath -ErrorAction SilentlyContinue
+ if($p.DriverDesc -and $p.'HardwareInformation.qwMemorySize'){
+  $gb=[math]::Round($p.'HardwareInformation.qwMemorySize'/1GB,1)
+  "MANUAL: GPU: $($p.DriverDesc), VRAM $gb ГБ, драйвер $($p.DriverVersion), дата $($p.DriverDate)"}}
+foreach($g in Get-CimInstance Win32_VideoController){"MANUAL: адаптер: $($g.Name), драйвер $($g.DriverVersion), екран $($g.CurrentRefreshRate) Гц"}
+'MANUAL: частоти й температура GPU недоступні без драйверного датчика'
+"""),
+  ("Оперативна пам'ять", r"""
+$m=Get-CimInstance Win32_PhysicalMemory
+$tot=[math]::Round(($m|Measure-Object Capacity -Sum).Sum/1GB)
+"MANUAL: RAM: $tot ГБ, модулів $($m.Count)"
+foreach($x in $m){"MANUAL:  - $($x.Manufacturer) $($x.PartNumber.Trim()), $([math]::Round($x.Capacity/1GB)) ГБ, заявлена $($x.Speed) МГц, працює $($x.ConfiguredClockSpeed) МГц"
+ if($x.ConfiguredClockSpeed -and $x.Speed -and $x.ConfiguredClockSpeed -lt $x.Speed){'MANUAL:    можливо, не ввімкнено XMP/EXPO у BIOS'}}
+"""),
+  ("Плата та BIOS", r"""
+$b=Get-CimInstance Win32_BaseBoard
+$i=Get-CimInstance Win32_BIOS
+"MANUAL: плата: $($b.Manufacturer) $($b.Product), ревізія $($b.Version)"
+"MANUAL: BIOS: $($i.SMBIOSBIOSVersion), дата $($i.ReleaseDate)"
+"""),
+  ("Накопичувачі", r"""
+foreach($d in Get-PhysicalDisk){
+ $r=$d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+ $t=if($r.Temperature){"$($r.Temperature) C"}else{'н/д'}
+ $w=if($null -ne $r.Wear){"$($r.Wear)%"}else{'н/д'}
+ "MANUAL: диск: $($d.FriendlyName), $($d.MediaType), $($d.BusType), $([math]::Round($d.Size/1GB)) ГБ, стан $($d.HealthStatus), темп. $t, знос $w"}
+foreach($v in Get-Volume | Where-Object DriveLetter){"MANUAL: розділ $($v.DriveLetter): вільно $([math]::Round($v.SizeRemaining/1GB)) з $([math]::Round($v.Size/1GB)) ГБ"}
+"""),
+  ("Монітори та мережа", r"""
+foreach($m in Get-CimInstance -Namespace root\wmi WmiMonitorID -ErrorAction SilentlyContinue){
+ $n=-join ($m.UserFriendlyName | Where-Object {$_ -ne 0} | ForEach-Object {[char]$_})
+ "MANUAL: монітор: $n"}
+foreach($a in Get-NetAdapter | Where-Object Status -eq 'Up'){"MANUAL: мережа: $($a.Name), $($a.InterfaceDescription), $($a.LinkSpeed)"}
+"""),
+ ]),
+ ("FACEIT READY", "M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6zM9 12l2 2 4-4", [
+  ("Перевірка вимог для FACEIT", r"""
+$uefi=$true;$sb=$false
+try{$sb=Confirm-SecureBootUEFI -ErrorAction Stop}catch{$uefi=$false}
+$tp=Get-CimInstance -Namespace root\cimv2\security\microsofttpm Win32_Tpm -ErrorAction SilentlyContinue
+$tpm2=($tp.SpecVersion -match '^2')
+$virt=[bool](Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled
+$dg=Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard Win32_DeviceGuard -ErrorAction SilentlyContinue
+$vbs=($dg.VirtualizationBasedSecurityStatus -eq 2)
+"MANUAL: UEFI: $uefi"
+"MANUAL: Secure Boot: $sb"
+"MANUAL: TPM 2.0: $tpm2"
+"MANUAL: віртуалізація в BIOS: $virt"
+"MANUAL: VBS: $vbs (для інформації)"
+'MANUAL: IOMMU автоматично не визначається, перевірте в BIOS (AMD-Vi або VT-d)'
+if(!$uefi -or !$tpm2){$st='NOT SUPPORTED'}elseif(!$sb -or !$virt){$st='NEEDS ATTENTION'}else{$st='READY'}
+"MANUAL: FACEIT статус: $st"
+if(!$uefi){'MANUAL: порада: потрібен режим UEFI замість Legacy/CSM'}
+if($uefi -and !$sb){'MANUAL: порада: увімкніть Secure Boot у BIOS'}
+if(!$tpm2){'MANUAL: порада: увімкніть fTPM або PTT у BIOS, якщо плата підтримує'}
+if(!$virt){'MANUAL: порада: увімкніть SVM або Intel VT-x у BIOS'}
+'MANUAL: критерії наші; остаточні вимоги дивіться на faceit.com'
+"""),
+ ]),
 ]
+
+BACKUPS = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NEXUS" / "backups"
+IRREVERSIBLE = ("застосунки", "тимчасові", "Оновити", "Відновити системні", "Edge", "Оптимізувати", "кеш", "компоненти", "Драйвери з Windows", "Встановлення", "Chrome", "Discord", "Steam", "WinRAR", "гібернац")
+TRACKED = (
+    [(f"HKCU:\\{CV}\\Themes\\Personalize", n) for n in ("AppsUseLightTheme", "SystemUsesLightTheme", "EnableTransparency")]
+    + [(f"HKCU:\\{CV}\\Explorer\\HideDesktopIcons\\NewStartPanel", "{20D04FE0-3AEA-1069-A2D8-08002B30309D}")]
+    + [(f"HKCU:\\{CV}\\Explorer\\Advanced", n) for n in ("TaskbarAl", "ShowTaskViewButton")]
+    + [(f"HKCU:\\{CV}\\Search", "SearchboxTaskbarMode")]
+    + [(f"HKCU:\\{CV}\\ContentDeliveryManager", n) for n in ("SilentInstalledAppsEnabled", "SystemPaneSuggestionsEnabled", "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled")]
+    + [(f"HKCU:\\{CV}\\AdvertisingInfo", "Enabled"), ("HKCU:\\Software\\Microsoft\\GameBar", "AutoGameModeEnabled")]
+)
+
+SNAPSHOT = r"""$d='@@DIR@@'
+New-Item $d -ItemType Directory -Force | Out-Null
+$out=@()
+foreach($i in @(@@ITEMS@@)){
+ $v=Get-ItemProperty -Path $i[0] -Name $i[1] -ErrorAction SilentlyContinue
+ if($v){$out+=[pscustomobject]@{path=$i[0];name=$i[1];exists=$true;value=$v.($i[1]);kind=(Get-Item $i[0]).GetValueKind($i[1]).ToString()}}
+ else{$out+=[pscustomobject]@{path=$i[0];name=$i[1];exists=$false;value=$null;kind='DWord'}}
+}
+ConvertTo-Json -InputObject @($out) | Set-Content "$d\snapshot.json" -Encoding UTF8
+(powercfg /getactivescheme) -replace '.*: (\S+).*','$1' | Set-Content "$d\power.txt"
+reg export "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "$d\advanced.reg" /y | Out-Null
+reg export "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" "$d\personalize.reg" /y | Out-Null
+"Копію збережено: $d"
+"""
+
+RESTORE = r"""$d='@@DIR@@'
+$s=Get-Content "$d\snapshot.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach($i in $s){
+ if($i.exists){
+  if(!(Test-Path $i.path)){New-Item $i.path -Force | Out-Null}
+  New-ItemProperty $i.path -Name $i.name -Value $i.value -PropertyType $i.kind -Force | Out-Null
+  "Відновлено: $($i.name)"
+ }else{
+  Remove-ItemProperty -Path $i.path -Name $i.name -ErrorAction SilentlyContinue
+  "Видалено доданий параметр: $($i.name)"
+ }
+}
+if(Test-Path "$d\power.txt"){$g=(Get-Content "$d\power.txt").Trim();if($g){powercfg /setactive $g;"План живлення: $g"}}
+$f="$env:ProgramData\nexus-autostart.txt"
+if(Test-Path $f){
+ foreach($l in Get-Content $f -Encoding UTF8){$k,$n=$l -split '\|',2
+  New-ItemProperty $k -Name $n -Value ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -PropertyType Binary -Force | Out-Null}
+ Remove-Item $f; 'Автозапуск повернуто'
+}
+'MANUAL: застосунки, видалені цією програмою, очищені файли та DISM/SFC не відновлюються'
+'MANUAL: перезавантажте ПК, щоб побачити всі зміни'
+"""
+
+def snapshot_code(d):
+    items = ",".join(f"@('{p}','{n}')" for p, n in TRACKED)
+    return SNAPSHOT.replace("@@DIR@@", d).replace("@@ITEMS@@", items)
+
+def restore_code(d):
+    return RESTORE.replace("@@DIR@@", d)
+
+def list_sessions():
+    if not BACKUPS.exists(): return []
+    return sorted([p for p in BACKUPS.iterdir() if (p / "snapshot.json").exists()], reverse=True)
+
+def describe_session(p):
+    try: j = json.loads((p / "journal.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError): return "Журнал для цієї копії відсутній."
+    out = [f"Час: {j.get('time', '')}", ""]
+    for t in j.get("tasks", []):
+        note = "без відкату" if any(k in t["name"] for k in IRREVERSIBLE) else "відновлюється"
+        out.append(f"{t['result']:10} {t['name']}  [{note}]")
+    return "\n".join(out)
+
+LOGDIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NEXUS" / "logs"
+LOGFILE = LOGDIR / "nexus.log"
+FLAG = LOGDIR / "running.flag"
+log = logging.getLogger("nexus")
+CRASH_FH = None
+ENTRY = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
+
+EVENTS = r"""$since=(Get-Date).AddDays(-7)
+'=== Системні помилки Windows (критичні й помилки) ==='
+foreach($x in Get-WinEvent -FilterHashtable @{LogName='System';Level=1,2;StartTime=$since} -MaxEvents 40 -ErrorAction SilentlyContinue){
+ "$($x.TimeCreated) [$($x.ProviderName) $($x.Id)] $(($x.Message -split '\r?\n')[0])"}
+'=== Збої застосунків ==='
+foreach($x in Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='Application Error','Windows Error Reporting';StartTime=$since} -MaxEvents 30 -ErrorAction SilentlyContinue){
+ "$($x.TimeCreated) [$($x.ProviderName) $($x.Id)] $(($x.Message -split '\r?\n')[0])"}
+"""
+
+def startup_log():
+    global CRASH_FH
+    try:
+        LOGDIR.mkdir(parents=True, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(LOGFILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s"))
+        log.setLevel(logging.DEBUG); log.addHandler(h)
+        CRASH_FH = open(LOGDIR / "crash.log", "a", encoding="utf-8"); faulthandler.enable(CRASH_FH)
+        def hook(t, v, tb): log.critical("Необроблений виняток:\n%s", "".join(traceback.format_exception(t, v, tb)))
+        sys.excepthook = hook; threading.excepthook = lambda a: hook(a.exc_type, a.exc_value, a.exc_traceback)
+        def qt_message(mode, ctx, msg):
+            lvl = {QtMsgType.QtWarningMsg: logging.WARNING, QtMsgType.QtCriticalMsg: logging.ERROR, QtMsgType.QtFatalMsg: logging.CRITICAL}.get(mode)
+            if lvl: log.log(lvl, "Qt: %s", msg)
+        qInstallMessageHandler(qt_message)
+        if FLAG.exists(): log.error("Попередній сеанс завершився аварійно (можливо, краш програми або системи)")
+        FLAG.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+        log.info("NEXUS v%s запущено; %s", VERSION, platform.platform())
+    except OSError:
+        pass
+
+def clean_exit():
+    try:
+        log.info("Закриття програми"); FLAG.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+def read_log(mode):
+    try: raw = LOGFILE.read_text(encoding="utf-8", errors="replace")[-400_000:]
+    except OSError: raw = ""
+    entries, cur = [], []
+    for line in raw.splitlines():
+        if ENTRY.match(line) and cur: entries.append("\n".join(cur)); cur = []
+        cur.append(line)
+    if cur: entries.append("\n".join(cur))
+    if mode == 1: entries = [e for e in entries if any(k in e[:45] for k in (" ERROR ", " CRITICAL ", " WARNING "))]
+    if mode == 2:
+        entries = [e for e in entries if " CRITICAL " in e[:45] or "аварійно" in e]
+        try: crash = (LOGDIR / "crash.log").read_text(encoding="utf-8", errors="replace")[-20000:].strip()
+        except OSError: crash = ""
+        if crash: entries.append("--- crash.log (faulthandler) ---\n" + crash)
+    return "\n".join(entries) or "Записів немає."
+
+class Runner(QThread):
+    ready = Signal(str)
+    def __init__(self, code):
+        super().__init__(); self.code = code
+    def run(self):
+        try: out = subprocess.run(ps(self.code), capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN, timeout=180).stdout.strip()
+        except Exception as e: out = f"Не вдалося зібрати події: {e}"
+        self.ready.emit(out)
 
 def ps(code):
     full = "$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8\n$ErrorActionPreference='Stop'\ntry{\n" + code + "\n}catch{\"$_\";exit 1}"
@@ -159,15 +370,19 @@ class Worker(QThread):
             if self.isInterruptionRequested():
                 self.status.emit(i, "Skipped"); continue
             if any(k in code for k in ("winget install", "winget upgrade", "Update.Session", "RestoreHealth")) and not online():
-                self.line.emit(f"{name}: немає інтернету"); self.status.emit(i, "Failed"); continue
+                self.line.emit(f"{name}: немає інтернету"); log.warning("Завдання «%s» пропущено: немає інтернету", name); self.status.emit(i, "Failed"); continue
             self.status.emit(i, "Running"); self.line.emit(f"--- {name}")
             try:
                 p = subprocess.Popen(ps(code), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
+                buf = []
                 for s in p.stdout:
-                    if s.strip(): self.line.emit(s.rstrip())
-                result = {0: "Completed", 3: "Skipped"}.get(p.wait(), "Failed")
+                    if s.strip(): self.line.emit(s.rstrip()); buf.append(s.rstrip())
+                rc = p.wait()
+                result = {0: "Completed", 3: "Skipped"}.get(rc, "Failed")
+                if result == "Failed": log.error("Завдання «%s» не виконано (код %s). Вивід:\n%s", name, rc, "\n".join(buf[-40:]))
+                else: log.info("Завдання «%s»: %s", name, result)
             except Exception as e:
-                self.line.emit(str(e)); result = "Failed"
+                self.line.emit(str(e)); result = "Failed"; log.exception("Завдання «%s»: виняток запуску", name)
             self.status.emit(i, result)
 
 class Info(QThread):
@@ -196,7 +411,7 @@ class Main(QMainWindow):
         super().__init__(); self.setWindowTitle("NEXUS Windows Setup"); self.resize(1320, 880)
         self.setWindowIcon(QIcon(svg(LOGO, 256))); self.stack = QStackedWidget(); self.setCentralWidget(self.stack)
         self.worker = None; self.groups = []
-        self.build_home(); self.build_run(); self.build_done()
+        self.build_home(); self.build_run(); self.build_done(); self.build_backup(); self.build_logs()
         self.probe = Info(); self.probe.ready.connect(self.info.setText); self.probe.start()
 
     def page(self):
@@ -211,7 +426,7 @@ class Main(QMainWindow):
         for i, title in enumerate(["Усі функції"] + [g[0] for g in GROUPS]):
             b = button(title.capitalize() if i else title, lambda _=False, n=i - 1: self.filter_cards(n), "nav")
             b.setCheckable(True); b.setAutoExclusive(True); b.setChecked(i == 0); nav.addWidget(b)
-        nav.addStretch(); head = QHBoxLayout(); logo = QLabel(); logo.setPixmap(svg(LOGO, 44))
+        nav.addStretch(); nav.addWidget(button("Backup & Restore", self.open_backup, "nav")); nav.addWidget(button("Логи та помилки", self.open_logs, "nav")); head = QHBoxLayout(); logo = QLabel(); logo.setPixmap(svg(LOGO, 44))
         head.addWidget(logo); head.addWidget(label("NEXUS Windows Setup", "title"), 1); head.addWidget(label("v" + VERSION, "dim")); v.addLayout(head)
         self.info = label("Визначення системи…", "panel"); v.addWidget(self.info)
         search = QLineEdit(); search.setPlaceholderText("Пошук функції…"); search.textChanged.connect(self.search_tasks); v.addWidget(search)
@@ -223,16 +438,79 @@ class Main(QMainWindow):
             for name, code in tasks:
                 b = QCheckBox(name); b.setChecked(not any(k in name for k in ("Стан", "Звіт", "Резервна", "DNS", "Повернути", "Edge", "застосунки", "тимчасові", "Оновити", "Відновити"))); c.addWidget(b); boxes.append((b, name, code))
             c.addStretch(); c.addWidget(button("Запустити модуль", lambda _=False, g=n: self.start([g])))
-            [b.setChecked(False) for b, _, _ in boxes if n >= 5]; self.groups.append(boxes); self.cards.append(card); grid.addWidget(card, n // 2, n % 2)
+            [b.setChecked(False) for b, _, _ in boxes if n in (5, 6)]; self.groups.append(boxes); self.cards.append(card); grid.addWidget(card, n // 2, n % 2)
         big = button("START FULL SETUP", lambda: self.start(range(5)), "primary")
         glow = QGraphicsDropShadowEffect(blurRadius=36, color=QColor("#2f8cff")); glow.setOffset(0, 0); big.setGraphicsEffect(glow); v.addWidget(big)
 
     def filter_cards(self, n):
+        self.stack.setCurrentIndex(0)
         for i, c in enumerate(self.cards): c.setVisible(n < 0 or i == n)
 
     def search_tasks(self, text):
         for boxes in self.groups:
             for b, name, _ in boxes: b.setVisible(text.lower() in name.lower())
+
+    def build_backup(self):
+        v = self.page(); v.addWidget(label("Резервні копії та відновлення", "title"))
+        v.addWidget(label("Перед кожним запуском зберігаються поточні значення параметрів, які змінює програма. Видалені застосунки, очищені файли та DISM/SFC не відновлюються.", "dim"))
+        self.sessions = QListWidget(); self.sessions.currentRowChanged.connect(self.show_session); v.addWidget(self.sessions, 1)
+        self.detail = QPlainTextEdit(); self.detail.setReadOnly(True); v.addWidget(self.detail, 1)
+        v.addWidget(button("Відновити вибрану копію", lambda: self.restore(False)))
+        v.addWidget(button("RESTORE DEFAULT SETTINGS (найстаріша копія)", lambda: self.restore(True), "primary"))
+        v.addWidget(button("← На головну", lambda: self.show_page(0)))
+
+    def open_backup(self):
+        self.dirs = list_sessions(); self.sessions.clear(); self.detail.clear()
+        self.sessions.addItems([p.name for p in self.dirs] or ["Копій поки немає"])
+        if self.dirs: self.sessions.setCurrentRow(0)
+        self.show_page(3)
+
+    def show_session(self, row):
+        if 0 <= row < len(self.dirs): self.detail.setPlainText(describe_session(self.dirs[row]))
+
+    def restore(self, oldest):
+        if not self.dirs: return
+        row = self.sessions.currentRow()
+        target = self.dirs[-1] if oldest else (self.dirs[row] if row >= 0 else None)
+        if target is None or not self.ask(f"Відновити параметри з копії {target.name}? Програма змінить налаштування Windows."): return
+        self.unchecked = 0; self.session = BACKUPS / (time.strftime("%Y%m%d-%H%M%S") + "-restore")
+        self.begin([(f"Відновлення з {target.name}", restore_code(str(target)))])
+
+    def build_logs(self):
+        v = self.page(); v.addWidget(label("Логи та помилки", "title")); v.addWidget(label(f"Файл журналу: {LOGFILE}", "dim"))
+        row = QHBoxLayout(); self.logmode = QComboBox(); self.logmode.addItems(["Усі записи", "Помилки й попередження", "Краші програми"])
+        self.logmode.currentIndexChanged.connect(self.refresh_logs); row.addWidget(self.logmode, 1)
+        for text, fn in (("Оновити", self.refresh_logs), ("Копіювати", self.copy_logs), ("Зберегти на стіл", self.export_logs), ("Папка", self.open_logdir)): row.addWidget(button(text, fn))
+        v.addLayout(row)
+        self.logview = QPlainTextEdit(); self.logview.setReadOnly(True); self.logview.setLineWrapMode(QPlainTextEdit.NoWrap); v.addWidget(self.logview, 1)
+        v.addWidget(button("Зібрати помилки Windows за 7 днів (краші, BSOD, збої застосунків)", self.collect_events))
+        v.addWidget(button("← На головну", lambda: self.show_page(0)))
+
+    def open_logs(self):
+        self.refresh_logs(); self.show_page(4)
+
+    def refresh_logs(self, *_):
+        self.logview.setPlainText(read_log(self.logmode.currentIndex()))
+        self.logview.verticalScrollBar().setValue(self.logview.verticalScrollBar().maximum())
+
+    def copy_logs(self):
+        QApplication.clipboard().setText(self.logview.toPlainText())
+
+    def export_logs(self):
+        desk = Path(QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)); f = desk / f"nexus-log-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+        head = f"NEXUS v{VERSION}\n{platform.platform()}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        try: f.write_text(head + read_log(0) + "\n\n=== Краші ===\n" + read_log(2), encoding="utf-8-sig"); QMessageBox.information(self, "NEXUS", f"Збережено: {f}")
+        except OSError as e: QMessageBox.warning(self, "NEXUS", f"Не вдалося зберегти: {e}")
+
+    def open_logdir(self):
+        LOGDIR.mkdir(parents=True, exist_ok=True); os.startfile(str(LOGDIR))
+
+    def collect_events(self):
+        self.logview.setPlainText("Збираю події Windows, зачекайте…"); self.runner = Runner(EVENTS)
+        self.runner.ready.connect(self.events_done); self.runner.start()
+
+    def events_done(self, text):
+        log.info("Події Windows за 7 днів:\n%s", text); self.logview.setPlainText(text or "Подій не знайдено.")
 
     def build_run(self):
         v = self.page(); self.current = label("", "title"); v.addWidget(self.current)
@@ -263,6 +541,12 @@ class Main(QMainWindow):
         chosen = [(n, c) for g in ids for b, n, c in self.groups[g] if b.isChecked()]
         self.unchecked = sum(not b.isChecked() for g in ids for b, _, _ in self.groups[g])
         if not chosen or not self.ask("Буде виконано:\n\n" + "\n".join(n for n, _ in chosen) + "\n\nПродовжити?"): return
+        self.session = BACKUPS / time.strftime("%Y%m%d-%H%M%S")
+        chosen = [("Резервна копія поточних налаштувань", snapshot_code(str(self.session)))] + chosen
+        self.begin(chosen)
+
+    def begin(self, chosen):
+        log.info("Сеанс: %s", ", ".join(n for n, _ in chosen))
         self.tasks = chosen; self.results = ["Waiting"] * len(chosen); self.list.clear(); self.log.clear(); self.bar.setValue(0)
         self.list.addItems([f"Waiting   {n}" for n, _ in chosen]); self.show_page(1); self.stop.setEnabled(True); self.stop.setText("Зупинити після поточного завдання")
         self.worker = Worker(chosen); self.worker.status.connect(self.update_task); self.worker.line.connect(self.log.appendPlainText)
@@ -280,12 +564,17 @@ class Main(QMainWindow):
         lines = [f"Успішно: {r.count('Completed')}", f"Помилок: {r.count('Failed')}", f"Пропущено: {r.count('Skipped') + self.unchecked}", ""]
         lines += [f"{s}: {n}" for s, (n, _) in zip(r, self.tasks)]
         lines += [""] + [x for x in log.splitlines() if x.startswith("MANUAL:")]
+        if "Failed" in r: lines += ["", "Деталі помилок дивіться в меню «Логи та помилки»."]
         text = "\n".join(lines); self.summary.setPlainText(text)
         self.done_title.setText("YOUR SYSTEM IS READY" if "Failed" not in r and not self.worker.isInterruptionRequested() else "ЗАВЕРШЕНО НЕ ПОВНІСТЮ")
         try:
             desk = Path(QStandardPaths.writableLocation(QStandardPaths.DesktopLocation))
             (desk / f"nexus-report-{time.strftime('%Y%m%d-%H%M%S')}.txt").write_text(text + "\n\n" + log, encoding="utf-8-sig")
         except OSError as e: self.summary.appendPlainText(f"Звіт не збережено: {e}")
+        try:
+            self.session.mkdir(parents=True, exist_ok=True)
+            (self.session / "journal.json").write_text(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "tasks": [{"name": n, "result": x} for x, (n, _) in zip(r, self.tasks)], "log": log}, ensure_ascii=False, indent=1), encoding="utf-8")
+        except (OSError, AttributeError): pass
         self.show_page(2)
 
     def restart(self):
@@ -318,7 +607,9 @@ QProgressBar::chunk{background:#2f8cff;border-radius:7px}
 if __name__ == "__main__":
     qt = QApplication(sys.argv)
     if "--make-icon" in sys.argv:
-        sys.exit(0 if save_icon("nexus.ico", 256) else 1)
+        sys.exit(0 if svg(LOGO, 256).save("nexus.ico", "ICO") else 1)
+    startup_log()
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
+        log.warning("Запуск без прав адміністратора або не в Windows")
         QMessageBox.warning(None, "NEXUS", "Запустіть програму у Windows від імені адміністратора."); sys.exit(1)
-    qt.setStyle("Fusion"); qt.setStyleSheet(STYLE); w = Main(); w.show(); sys.exit(qt.exec())
+    qt.aboutToQuit.connect(clean_exit); qt.setStyle("Fusion"); qt.setStyleSheet(STYLE); w = Main(); w.show(); sys.exit(qt.exec())
