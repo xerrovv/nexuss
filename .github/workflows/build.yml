@@ -8,8 +8,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: 3.12
-      - run: cmd /c build.bat < nul
+      - shell: cmd
+        run: call build.bat < nul
       - uses: actions/upload-artifact@v4
         with:
           name: NEXUS-Windows-Setup
           path: dist/NEXUS-Windows-Setup.exe
+          if-no-files-found: error
